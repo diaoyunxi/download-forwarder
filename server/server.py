@@ -548,6 +548,37 @@ def sanitize_arguments(args_str):
     return cleaned.split()
 
 
+# 安全：HTTP 头字段名只允许 RFC 7230 token 字符。
+_HEADER_NAME_RE = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
+# CR/LF/NUL 会把一个 header 拆成多行，凭空注入额外请求头 (CWE-113)。
+_HEADER_CONTROL_RE = re.compile(r"[\r\n\x00]")
+
+
+def _sanitize_header_value(value) -> str:
+    """净化单个 header 值；含 CR/LF/NUL 时返回空串（整条不转发）。
+
+    curl 的 -H、ffmpeg 的 -headers、aria2c 的 --header 都把整段字符串交给
+    下载器拼接 HTTP 请求。sanitize_arguments 只覆盖 arguments，cookie 与
+    自定义 header 这条路径必须单独处理。
+    """
+    text = str(value).strip()
+    return "" if _HEADER_CONTROL_RE.search(text) else text
+
+
+def _sanitize_headers(headers) -> dict:
+    """清洗自定义 header 字典：丢弃非法字段名与含控制字符的字段值。"""
+    cleaned = {}
+    for key, value in (headers or {}).items():
+        name = str(key)
+        if not _HEADER_NAME_RE.fullmatch(name):
+            continue
+        text = _sanitize_header_value(value)
+        if _HEADER_CONTROL_RE.search(str(value)):
+            continue
+        cleaned[name] = text
+    return cleaned
+
+
 def sanitize_filename(filename):
     if not filename:
         return ""
@@ -1321,7 +1352,10 @@ class DownloadHandler(BaseHTTPRequestHandler):
         # 安全过滤：移除 shell 元字符，防止命令注入（subprocess 已使用 shell=False，
         # 此处为防御性过滤，避免下载器二次解释参数）
         arg_list = sanitize_arguments(args)
-        headers = headers or {}
+        # 安全：cookie 与自定义 header 也会进入 --header / -headers，
+        # 必须和 arguments 一样过滤 CRLF，否则可注入额外 HTTP 头 (CWE-113)。
+        headers = _sanitize_headers(headers)
+        cookies = _sanitize_header_value(cookies)
 
         # Helper: build the list of --header / -H flags for cookies and any
         # custom headers. Referer/User-Agent are added via dedicated flags for
@@ -1530,6 +1564,9 @@ class DownloadHandler(BaseHTTPRequestHandler):
         srv_ua = str(cfg.get("custom_user_agent") or "").strip()
         if srv_ua:
             headers["User-Agent"] = srv_ua
+        # 与 _build_command 保持同一套净化规则：urllib 会拒绝 CRLF，
+        # 但提前清洗能让 /check 与下载路径行为一致。
+        headers = _sanitize_headers(headers)
 
         try:
             _validate_url_scheme(url)
