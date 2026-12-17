@@ -52,7 +52,9 @@ async function loadNotifyPrefs() {
     console.warn("loadNotifyPrefs 读取存储失败:", e);
   }
 }
-loadNotifyPrefs();
+// MV3 worker 可能被任意事件唤醒，storage 读取是异步的：
+// 未等它完成就发出的 fetchJSON 会缺 Bearer 头，被服务器 401 拒绝。
+const prefsReady = loadNotifyPrefs();
 
 // Listen for pref changes from popup
 chrome.storage.onChanged.addListener((changes, area) => {
@@ -162,6 +164,8 @@ async function getReferer(tabId) {
 }
 
 async function fetchJSON(url, options) {
+  // 等待令牌/偏好装载完成，避免 worker 唤醒竞态导致的未鉴权请求
+  await prefsReady;
   // v1.9.0: inject Bearer token into all requests when configured.
   // /ping is exempt on the server side, but sending the header there is
   // harmless and keeps the code path uniform.
