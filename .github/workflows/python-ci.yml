@@ -28,7 +28,7 @@ jobs:
 
       - name: Lint with ruff
         run: |
-          ruff check . --select F,E,S,B --output-format=github
+          ruff check . --output-format=github
 
       - name: Security check with bandit
         run: |

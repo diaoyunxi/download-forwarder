@@ -18,32 +18,33 @@ Enhanced with:
 - v1.9.0: aria2c downloader support
 """
 
+import contextlib
+import datetime
+import hmac
 import json
+import logging
+import logging.handlers
 import os
 import platform
-import contextlib
+import re
+import shutil
+import signal
 import subprocess
 import sys
 import threading
 import time
-import datetime
-from datetime import timezone
-import shutil
-import re
-import uuid
-import signal
-import hmac
-import logging
-import logging.handlers
-import urllib.request
 import urllib.error
-from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
-from urllib.parse import urlparse, parse_qs
+import urllib.request
+import uuid
+from datetime import timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlparse
 
 # v1.9.1: urllib 连接池，避免每次预检都新建 opener
 _urllib_pool_lock = threading.Lock()
 _urllib_opener = None
 _urllib_opener_proxy = None  # 记录当前 opener 对应的 proxy 字符串
+
 
 def _get_urllib_opener(proxy=""):
     """获取或创建带连接池复用的 urllib opener。当 proxy 参数变化时重建。
@@ -62,6 +63,7 @@ def _get_urllib_opener(proxy=""):
                 _urllib_opener = urllib.request.build_opener()
             _urllib_opener_proxy = proxy
         return _urllib_opener
+
 
 # === Configuration ===
 PORT = 18735
@@ -86,7 +88,10 @@ TASK_TTL_SECONDS = 1800
 # list of extensions (lowercase, no leading dot) to a subfolder name. The
 # rules can be fully overridden from the config file / popup UI.
 DEFAULT_CATEGORY_RULES = [
-    {"name": "Documents", "extensions": ["pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "md", "csv", "epub"]},
+    {
+        "name": "Documents",
+        "extensions": ["pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "md", "csv", "epub"],
+    },
     {"name": "Archives", "extensions": ["zip", "rar", "7z", "tar", "gz", "bz2", "xz", "iso"]},
     {"name": "Video", "extensions": ["mp4", "mkv", "avi", "mov", "wmv", "flv", "webm", "m4v", "mpg", "mpeg"]},
     {"name": "Audio", "extensions": ["mp3", "flac", "wav", "aac", "ogg", "m4a", "wma"]},
@@ -112,10 +117,13 @@ _ALLOWED_URL_SCHEMES = frozenset({"http", "https"})
 def _validate_url_scheme(url: str) -> None:
     """校验 URL scheme 是否在白名单内，拒绝 file:// 等危险协议。"""
     from urllib.parse import urlparse
-    parsed = urlparse(url)
-    if parsed.scheme and parsed.scheme.lower() not in _ALLOWED_URL_SCHEMES:
-        raise ValueError(f"URL scheme '{parsed.scheme}' 不在白名单 {_ALLOWED_URL_SCHEMES} 中")
 
+    parsed = urlparse(url)
+    scheme = (parsed.scheme or "").lower()
+    # 无 scheme 的 "//host/path" 或 "host/path" 也必须拒绝：注释与文档都
+    # 声明"仅允许 http/https"，放行空 scheme 等于给白名单开了一个缺口。
+    if scheme not in _ALLOWED_URL_SCHEMES:
+        raise ValueError(f"URL scheme '{scheme or '(empty)'}' 不在白名单 {_ALLOWED_URL_SCHEMES} 中")
 
 
 # v1.9.1: 移除独立的 _active_downloads 计数器，统一从 _tasks 字典计算运行中任务数。
@@ -135,12 +143,51 @@ def _gen_task_id():
     return uuid.uuid4().hex[:12]
 
 
-def _register_task(process, url, program, filename, source="auto"):
+def _reserve_task_slot(limit):
+    """在锁内原子地完成「检查并发上限 + 预留槽位」，返回预留 task_id 或 None。
+
+    仅做检查再启动会给并发请求留下 check-then-launch 竞态窗口；
+    预留条目计入活跃数，启动失败时由调用方释放。
+    """
+    with _tasks_lock:
+        active = sum(1 for t in _tasks.values() if t.get("status") in ("running", "reserved"))
+        if active >= limit:
+            return None
+        task_id = _gen_task_id()
+        _tasks[task_id] = {
+            "task_id": task_id,
+            "pid": None,
+            "process": None,
+            "url": "",
+            "program": "",
+            "filename": "",
+            "source": "",
+            "started_at": "",
+            "started_ts": time.time(),
+            "status": "reserved",
+            "ended_at": "",
+            "ended_ts": 0.0,
+            "exit_code": None,
+        }
+        return task_id
+
+
+def _release_task_slot(task_id):
+    """释放一个尚未被真实任务消费的预留槽位。"""
+    if not task_id:
+        return
+    with _tasks_lock:
+        entry = _tasks.get(task_id)
+        if entry and entry.get("status") == "reserved":
+            _tasks.pop(task_id, None)
+
+
+def _register_task(process, url, program, filename, source="auto", task_id=None):
     """Register a newly-spawned download subprocess and start a watcher thread
     that updates the task status when the process exits. Returns the task_id.
     v1.9.1: 将 Popen 对象存入 task dict，以便 _cancel_task 能直接 wait 进程退出。
     """
-    task_id = _gen_task_id()
+    task_id = task_id or _gen_task_id()
     started = datetime.datetime.now(timezone.utc)
     with _tasks_lock:
         _tasks[task_id] = {
@@ -280,7 +327,12 @@ def _prune_tasks():
     with _tasks_lock:
         stale = []
         for tid, t in _tasks.items():
-            if t["status"] == "running":
+            if t.get("status") == "running":
+                continue
+            if t.get("status") == "reserved":
+                # 异常路径残留的占位不能永久占用并发名额
+                if (t.get("started_ts") or 0) + 60 < time.time():
+                    stale.append(tid)
                 continue
             end_ts = t.get("ended_ts") or 0.0
             if end_ts and end_ts < cutoff:
@@ -321,7 +373,7 @@ def load_config():
         # 需要从磁盘读取
         if os.path.exists(CONFIG_FILE):
             try:
-                with open(CONFIG_FILE, "r", encoding="utf-8") as f:
+                with open(CONFIG_FILE, encoding="utf-8") as f:
                     data = json.load(f)
             except (json.JSONDecodeError, OSError):
                 data = {}
@@ -366,7 +418,9 @@ def load_config():
 def save_config(data):
     _ensure_config_dir()
     import tempfile
+
     with _config_lock:
+        tmp_path = None
         try:
             fd, tmp_path = tempfile.mkstemp(dir=os.path.dirname(CONFIG_FILE), suffix=".tmp")
             with os.fdopen(fd, "w", encoding="utf-8") as f:
@@ -377,12 +431,17 @@ def save_config(data):
                 _config_cache["data"] = data
                 _config_cache["mtime"] = os.path.getmtime(CONFIG_FILE)
             except OSError:
-                pass
-        except OSError:
-            try:
-                os.unlink(tmp_path)
-            except OSError:
-                pass
+                return False
+        except OSError as e:
+            if tmp_path:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+            log_message("ERROR", f"Failed to save config: {e}")
+            # 缓存保持原值，绝不声称写入成功
+            return False
+        return True
 
 
 def load_history():
@@ -390,15 +449,15 @@ def load_history():
     if not os.path.exists(HISTORY_FILE):
         return []
     try:
-        with open(HISTORY_FILE, "r", encoding="utf-8") as f:
+        with open(HISTORY_FILE, encoding="utf-8") as f:
             return json.load(f)
     except (json.JSONDecodeError, OSError):
         return []
 
 
 def append_history(entry):
-    """追加一条历史记录到 history.json。"""
-    append_history_batch([entry])
+    """追加一条历史记录到 history.json，返回是否落盘成功。"""
+    return append_history_batch([entry])
 
 
 def append_history_batch(entries):
@@ -413,16 +472,22 @@ def append_history_batch(entries):
         max_items = cfg.get("max_history", MAX_HISTORY)
         history = history[:max_items]
         import tempfile
+
+        tmp_path = None
         try:
             fd, tmp_path = tempfile.mkstemp(dir=os.path.dirname(HISTORY_FILE), suffix=".tmp")
             with os.fdopen(fd, "w", encoding="utf-8") as f:
                 json.dump(history, f, ensure_ascii=False, indent=2)
             os.replace(tmp_path, HISTORY_FILE)
-        except OSError:
-            try:
-                os.unlink(tmp_path)
-            except OSError:
-                pass
+        except OSError as e:
+            if tmp_path:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+            log_message("ERROR", f"Failed to append history: {e}")
+            return False
+        return True
 
 
 # v1.9.1: 使用 Python logging 模块替代手写 log_message，支持日志级别控制和按大小轮转。
@@ -443,12 +508,12 @@ def _init_logger():
         # 按大小轮转的文件 handler（最大 5MB，保留 3 个备份）
         try:
             _file_handler = logging.handlers.RotatingFileHandler(
-                LOG_FILE, maxBytes=5 * 1024 * 1024, backupCount=3,
-                encoding="utf-8"
+                LOG_FILE, maxBytes=5 * 1024 * 1024, backupCount=3, encoding="utf-8"
             )
             _file_handler.setLevel(logging.DEBUG)
-            _file_formatter = logging.Formatter("[%(asctime)s] [%(levelname)s] %(message)s",
-                                                datefmt="%Y-%m-%d %H:%M:%S")
+            _file_formatter = logging.Formatter(
+                "[%(asctime)s] [%(levelname)s] %(message)s", datefmt="%Y-%m-%d %H:%M:%S"
+            )
             _file_handler.setFormatter(_file_formatter)
             _logger.addHandler(_file_handler)
         except OSError:
@@ -456,8 +521,7 @@ def _init_logger():
         # 控制台 handler
         _console_handler = logging.StreamHandler(sys.stdout)
         _console_handler.setLevel(logging.INFO)
-        _console_formatter = logging.Formatter("[%(asctime)s] [%(levelname)s] %(message)s",
-                                               datefmt="%Y-%m-%d %H:%M:%S")
+        _console_formatter = logging.Formatter("[%(asctime)s] [%(levelname)s] %(message)s", datefmt="%Y-%m-%d %H:%M:%S")
         _console_handler.setFormatter(_console_formatter)
         _logger.addHandler(_console_handler)
         _LOG_INITIALIZED = True
@@ -639,6 +703,24 @@ def categorize_filename(filename, rules):
     return ""
 
 
+def _as_int(value, default=0, minimum=0):
+    """把配置/请求里的标量安全地归一化为整数，避免字符串进入数值比较。
+
+    旧实现直接把 speed_limit / concurrent_limit / max_retries 用于 `> 0`
+    或 `range()`，字符串会抛 TypeError 并让请求线程断连。
+    """
+    try:
+        n = int(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    return max(minimum, n)
+
+
+# 重试次数上限：下载器不可用时每次尝试都会 sleep 0.1s，
+# 超大 max_retries 会长期占住请求线程，必须在进入循环前封顶。
+MAX_SUPPORTED_RETRIES = 5
+
+
 def human_readable_size(num_bytes):
     """Format a byte count into a human-readable string."""
     try:
@@ -681,7 +763,35 @@ class DownloadHandler(BaseHTTPRequestHandler):
         # v1.9.0: allow Authorization header so the extension can send the
         # Bearer token required when auth_token is configured server-side.
         self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
-        self.send_header('X-Content-Type-Options', 'nosniff')
+        self.send_header("X-Content-Type-Options", "nosniff")
+
+    def _trusted_post_origin(self):
+        """仅允许本机/扩展来源发起状态变更 POST。
+
+        浏览器页面可以用 text/plain 的简单请求绕过预检打到 loopback 服务，
+        因此 Origin 白名单与 Content-Type 检查必须同时生效；无 Origin 的
+        非浏览器请求（curl 等本地调用）不受 CSRF 影响，允许通过。
+        """
+        origin = (self.headers.get("Origin") or "").strip()
+        if not origin:
+            return True
+        if origin.startswith(("chrome-extension://", "moz-extension://")):
+            return True
+        try:
+            parsed = urlparse(origin)
+            host = (parsed.hostname or "").lower()
+        except ValueError:
+            return False
+        return parsed.scheme in ("http", "https") and host in (
+            "localhost", "127.0.0.1", "::1", "[::1]", "0:0:0:0:0:0:0:1"
+        )
+
+    def _require_json_content_type(self):
+        ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+        if ctype != "application/json":
+            self._send_error("Content-Type must be application/json", 415)
+            return False
+        return True
 
     def do_OPTIONS(self):
         self.send_response(204)
@@ -718,7 +828,7 @@ class DownloadHandler(BaseHTTPRequestHandler):
         # Accept "Bearer <token>" (RFC 6750) or a raw token for convenience.
         token = ""
         if header.startswith("Bearer "):
-            token = header[len("Bearer "):].strip()
+            token = header[len("Bearer ") :].strip()
         elif header:
             token = header.strip()
         # Also accept ?token=... query parameter as a fallback for browser-initiated
@@ -739,10 +849,14 @@ class DownloadHandler(BaseHTTPRequestHandler):
         self._send_cors_headers()
         self.send_header("WWW-Authenticate", 'Bearer realm="download-forwarder"')
         self.end_headers()
-        self.wfile.write(json.dumps({
-            "status": "error",
-            "message": "Unauthorized: missing or invalid auth token",
-        }).encode("utf-8"))
+        self.wfile.write(
+            json.dumps(
+                {
+                    "status": "error",
+                    "message": "Unauthorized: missing or invalid auth token",
+                }
+            ).encode("utf-8")
+        )
 
     def _rate_limited(self):
         """检查请求频率限制，超限则发送 429 响应并返回 True。"""
@@ -752,10 +866,14 @@ class DownloadHandler(BaseHTTPRequestHandler):
             self._send_cors_headers()
             self.send_header("Retry-After", str(_RATE_LIMIT_WINDOW))
             self.end_headers()
-            self.wfile.write(json.dumps({
-                "status": "error",
-                "message": "请求过于频繁，请稍后再试",
-            }).encode("utf-8"))
+            self.wfile.write(
+                json.dumps(
+                    {
+                        "status": "error",
+                        "message": "请求过于频繁，请稍后再试",
+                    }
+                ).encode("utf-8")
+            )
             return True
         return False
 
@@ -765,16 +883,18 @@ class DownloadHandler(BaseHTTPRequestHandler):
         if not (self.path == "/ping" or self.path.startswith("/ping?")) and self._rate_limited():
             return
         if self.path == "/ping" or self.path.startswith("/ping?"):
-            self._send_json({
-                "status": "ok",
-                "message": "Download Forwarder server is running",
-                "version": VERSION,
-                "platform": platform.system(),
-                "available_programs": detect_available_programs(),
-                # v1.9.0: tell the extension whether auth is required so the
-                # popup can prompt the user to enter a token.
-                "auth_required": self._is_auth_required(),
-            })
+            self._send_json(
+                {
+                    "status": "ok",
+                    "message": "Download Forwarder server is running",
+                    "version": VERSION,
+                    "platform": platform.system(),
+                    "available_programs": detect_available_programs(),
+                    # v1.9.0: tell the extension whether auth is required so the
+                    # popup can prompt the user to enter a token.
+                    "auth_required": self._is_auth_required(),
+                }
+            )
         # v1.9.0: /tasks is an auth-protected endpoint that lists all known
         # download tasks (running + recently finished). Used by the popup's
         # task manager UI.
@@ -783,24 +903,31 @@ class DownloadHandler(BaseHTTPRequestHandler):
                 self._send_unauthorized()
                 return
             _prune_tasks()
-            self._send_json({
-                "status": "ok",
-                "tasks": _list_tasks(),
-                "running": sum(1 for t in _list_tasks() if t.get("status") == "running"),
-            })
+            self._send_json(
+                {
+                    "status": "ok",
+                    "tasks": _list_tasks(),
+                    "running": sum(1 for t in _list_tasks() if t.get("status") == "running"),
+                }
+            )
         elif self.path == "/history" or self.path.startswith("/history?"):
             if not self._check_auth():
                 self._send_unauthorized()
                 return
-            self._send_json({
-                "status": "ok",
-                "history": load_history(),
-            })
+            self._send_json(
+                {
+                    "status": "ok",
+                    "history": load_history(),
+                }
+            )
         elif self.path == "/config" or self.path.startswith("/config?"):
             if not self._check_auth():
                 self._send_unauthorized()
                 return
-            cfg = load_config()
+            # load_config() 返回的是缓存对象的引用，绝不能就地修改：
+            # 否则 pop("auth_token") 会从缓存里删掉令牌，后续 _check_auth()
+            # 读到空令牌直接放行，一次 GET /config 就能绕过全部鉴权。
+            cfg = dict(load_config())
             cfg["status"] = "ok"
             cfg["available_programs"] = detect_available_programs()
             # Never echo the full auth_token back to the client; expose only
@@ -821,7 +948,7 @@ class DownloadHandler(BaseHTTPRequestHandler):
             logs = []
             if os.path.exists(LOG_FILE):
                 try:
-                    with open(LOG_FILE, "r", encoding="utf-8", errors="replace") as f:
+                    with open(LOG_FILE, encoding="utf-8", errors="replace") as f:
                         lines = f.readlines()
                         logs = lines[-limit:]
                 except OSError:
@@ -850,6 +977,10 @@ class DownloadHandler(BaseHTTPRequestHandler):
         # 应用请求频率限制（POST 端点均需限流）
         if self._rate_limited():
             return
+        # 未配置 token 时也要挡住跨站简单请求（CSRF / DNS rebinding）
+        if not self._trusted_post_origin():
+            self._send_error("Cross-origin request rejected", 403)
+            return
         # v1.9.0: token auth applies to all POST endpoints (no /ping POST here).
         if not self._check_auth():
             self._send_unauthorized()
@@ -861,6 +992,9 @@ class DownloadHandler(BaseHTTPRequestHandler):
                 self._handle_config_reset()
             else:
                 self._handle_history_clear()
+            return
+
+        if not self._require_json_content_type():
             return
 
         try:
@@ -877,6 +1011,9 @@ class DownloadHandler(BaseHTTPRequestHandler):
             data = json.loads(body.decode("utf-8"))
         except (json.JSONDecodeError, UnicodeDecodeError):
             self._send_error("Invalid JSON", 400)
+            return
+        if not isinstance(data, dict):
+            self._send_error("JSON body must be an object", 400)
             return
 
         if self.path.startswith("/download"):
@@ -912,12 +1049,14 @@ class DownloadHandler(BaseHTTPRequestHandler):
             results.append({"task_id": tid, "ok": ok, "message": msg})
             if ok:
                 cancelled += 1
-        self._send_json({
-            "status": "ok",
-            "cancelled": cancelled,
-            "total": len(task_ids),
-            "results": results,
-        })
+        self._send_json(
+            {
+                "status": "ok",
+                "cancelled": cancelled,
+                "total": len(task_ids),
+                "results": results,
+            }
+        )
 
     def _handle_download(self, data):
         url = (data.get("url") or "").strip()
@@ -947,16 +1086,15 @@ class DownloadHandler(BaseHTTPRequestHandler):
 
         cfg = load_config()
         download_dir = cfg.get("download_dir") or os.path.join(os.path.expanduser("~"), "Downloads")
-        max_retries = cfg.get("max_retries", 3)
+        max_retries = min(_as_int(cfg.get("max_retries", 3), 3, 0), MAX_SUPPORTED_RETRIES)
         url_rules = cfg.get("url_rules", [])
         # Honor client-supplied concurrent_limit if present (extension sends its UI value),
-        # otherwise fall back to the server-side configured limit.
-        try:
-            client_concurrent = int(data.get("concurrent_limit", 0))
-        except (TypeError, ValueError):
-            client_concurrent = 0
-        concurrent_limit = client_concurrent or cfg.get("concurrent_limit", 5)
-        speed_limit = speed_limit or cfg.get("speed_limit", 0)
+        # otherwise fall back to the server-side configured limit. 客户端值先
+        # 归一化并钳制：负数不能把每个下载都判成 429，超大值也不能绕过配置。
+        client_concurrent = min(_as_int(data.get("concurrent_limit", 0), 0, 0), 100)
+        concurrent_limit = client_concurrent or _as_int(cfg.get("concurrent_limit", 5), 5, 1)
+        # 先归一化请求值再决定回退：字符串 "0" 是 truthy，不能盖掉配置的限速。
+        speed_limit = _as_int(speed_limit, 0, 0) or _as_int(cfg.get("speed_limit", 0), 0, 0)
 
         # v1.6.0: fall back to server-side proxy / custom headers when the
         # request did not already include them (e.g. direct API callers).
@@ -976,17 +1114,9 @@ class DownloadHandler(BaseHTTPRequestHandler):
         if not is_manual and source == "auto":
             # Filetype filter
             if cfg.get("filetype_filter_enabled") and cfg.get("filetype_filter"):
-                allowed_exts = [
-                    e.strip().lower()
-                    for e in cfg["filetype_filter"].split(",")
-                    if e.strip()
-                ]
+                allowed_exts = [e.strip().lower() for e in cfg["filetype_filter"].split(",") if e.strip()]
                 candidate_name = filename or get_filename_from_url(url)
-                ext = (
-                    candidate_name.rsplit(".", 1)[-1].lower()
-                    if "." in candidate_name
-                    else ""
-                )
+                ext = candidate_name.rsplit(".", 1)[-1].lower() if "." in candidate_name else ""
                 if allowed_exts and ext not in allowed_exts:
                     log_message("INFO", f"Skipped (filetype filter): .{ext} not in {allowed_exts}")
                     self._send_error(f"File type .{ext} not allowed by filter", 403)
@@ -994,11 +1124,7 @@ class DownloadHandler(BaseHTTPRequestHandler):
 
             # Whitelist (only intercept these)
             if cfg.get("whitelist_enabled") and cfg.get("url_whitelist"):
-                patterns = [
-                    p.strip()
-                    for p in cfg["url_whitelist"].splitlines()
-                    if p.strip()
-                ]
+                patterns = [p.strip() for p in cfg["url_whitelist"].splitlines() if p.strip()]
                 if patterns:
                     allowed = False
                     for pat in patterns:
@@ -1015,11 +1141,7 @@ class DownloadHandler(BaseHTTPRequestHandler):
 
             # Blacklist (never intercept these)
             if cfg.get("blacklist_enabled") and cfg.get("url_blacklist"):
-                patterns = [
-                    p.strip()
-                    for p in cfg["url_blacklist"].splitlines()
-                    if p.strip()
-                ]
+                patterns = [p.strip() for p in cfg["url_blacklist"].splitlines() if p.strip()]
                 for pat in patterns:
                     try:
                         if re.search(pat, url, re.IGNORECASE):
@@ -1029,9 +1151,10 @@ class DownloadHandler(BaseHTTPRequestHandler):
                     except re.error:
                         continue
 
-        # Check concurrent download limit
-        active_downloads = self._count_active_downloads()
-        if active_downloads >= concurrent_limit:
+        # 原子预留并发槽位，消除「先检查再启动」的竞态窗口
+        slot = _reserve_task_slot(concurrent_limit)
+        if slot is None:
+            active_downloads = self._count_active_downloads()
             log_message("WARNING", f"Concurrent download limit reached ({active_downloads}/{concurrent_limit})")
             self._send_error(f"Concurrent download limit reached ({active_downloads}/{concurrent_limit})", 429)
             return
@@ -1062,6 +1185,7 @@ class DownloadHandler(BaseHTTPRequestHandler):
         try:
             os.makedirs(effective_dir, exist_ok=True)
         except OSError as e:
+            _release_task_slot(slot)
             log_message("ERROR", f"Failed to create download directory: {e}")
             self._send_error("Cannot create download directory", 500)
             return
@@ -1071,9 +1195,17 @@ class DownloadHandler(BaseHTTPRequestHandler):
         attempt = 0
         for attempt in range(max_retries + 1):
             result = self._start_download(
-                url, program, args, filename, effective_dir,
-                speed_limit, cookies=cookies, headers=headers, proxy=proxy,
+                url,
+                program,
+                args,
+                filename,
+                effective_dir,
+                speed_limit,
+                cookies=cookies,
+                headers=headers,
+                proxy=proxy,
                 source=source,
+                reserved_task_id=slot,
             )
             if result.get("status") == "success":
                 self._register_download()
@@ -1085,6 +1217,7 @@ class DownloadHandler(BaseHTTPRequestHandler):
                 time.sleep(0.1)
             else:
                 log_message("ERROR", f"All {max_retries + 1} attempts failed")
+        _release_task_slot(slot)
 
         entry = {
             "timestamp": datetime.datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
@@ -1102,14 +1235,17 @@ class DownloadHandler(BaseHTTPRequestHandler):
         }
 
         if result.get("status") == "success":
-            append_history(entry)
             log_message("INFO", f"Started download via {program}: {url}")
         else:
             entry["status"] = "error"
-            append_history(entry)
             log_message("ERROR", f"Download failed after {attempt + 1} attempts ({program}): {result.get('message')}")
+        history_saved = append_history(entry)
+        if not history_saved:
+            log_message("ERROR", "Download result not persisted to history")
+            result["history_saved"] = False
+            result["message"] = (result.get("message", "") + " (history not saved)").strip()
 
-        self.send_response(200)
+        self.send_response(200 if history_saved else 500)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self._send_cors_headers()
         self.end_headers()
@@ -1194,12 +1330,16 @@ class DownloadHandler(BaseHTTPRequestHandler):
                     if isinstance(exts, str):
                         exts = [e.strip() for e in exts.split(",") if e.strip()]
                     if name and isinstance(exts, list):
-                        cleaned.append({
-                            "name": name,
-                            "extensions": [str(e).lower().lstrip(".") for e in exts if str(e).strip()],
-                        })
+                        cleaned.append(
+                            {
+                                "name": name,
+                                "extensions": [str(e).lower().lstrip(".") for e in exts if str(e).strip()],
+                            }
+                        )
                 cfg["category_rules"] = cleaned
-        save_config(cfg)
+        if not save_config(cfg):
+            self._send_error("Failed to save config", 500)
+            return
         log_message("INFO", "Configuration updated")
         self.send_response(200)
         self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -1252,7 +1392,9 @@ class DownloadHandler(BaseHTTPRequestHandler):
                 # v1.9.0
                 "auth_token": "",
             }
-            save_config(default_cfg)
+            if not save_config(default_cfg):
+                self._send_error("Reset failed", 500)
+                return
             log_message("INFO", "Server config reset to defaults")
         except OSError:
             self._send_error("Reset failed", 500)
@@ -1261,17 +1403,34 @@ class DownloadHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self._send_cors_headers()
         self.end_headers()
-        self.wfile.write(
-            json.dumps({"status": "ok", "message": "Config reset"}).encode("utf-8")
-        )
+        self.wfile.write(json.dumps({"status": "ok", "message": "Config reset"}).encode("utf-8"))
 
-    def _start_download(self, url, program, args, filename, download_dir,
-                       speed_limit=0, cookies="", headers=None, proxy="",
-                       source="auto"):
+    def _start_download(
+        self,
+        url,
+        program,
+        args,
+        filename,
+        download_dir,
+        speed_limit=0,
+        cookies="",
+        headers=None,
+        proxy="",
+        source="auto",
+        reserved_task_id=None,
+    ):
         headers = headers or {}
+        speed_limit = _as_int(speed_limit, 0, 0)
         cmd = self._build_command(
-            url, program, args, filename, download_dir, speed_limit,
-            cookies=cookies, headers=headers, proxy=proxy,
+            url,
+            program,
+            args,
+            filename,
+            download_dir,
+            speed_limit,
+            cookies=cookies,
+            headers=headers,
+            proxy=proxy,
         )
 
         if not cmd:
@@ -1311,6 +1470,7 @@ class DownloadHandler(BaseHTTPRequestHandler):
                 program=program,
                 filename=filename or get_filename_from_url(url),
                 source=source,
+                task_id=reserved_task_id,
             )
             extra = []
             if cookies:
@@ -1340,17 +1500,18 @@ class DownloadHandler(BaseHTTPRequestHandler):
     def _count_active_downloads(self):
         """v1.9.1: 统一从 _tasks 字典计算运行中任务数，替代独立计数器。"""
         with _tasks_lock:
-            return sum(1 for t in _tasks.values() if t.get("status") == "running")
+            return sum(1 for t in _tasks.values() if t.get("status") in ("running", "reserved"))
 
     def _register_download(self):
         """v1.9.1: 不再维护独立计数器。任务注册由 _register_task 处理，
         运行中任务数通过 _count_active_downloads 从 _tasks 字典动态计算。"""
-        pass
 
-    def _build_command(self, url, program, args, filename, download_dir,
-                       speed_limit=0, cookies="", headers=None, proxy=""):
+    def _build_command(
+        self, url, program, args, filename, download_dir, speed_limit=0, cookies="", headers=None, proxy=""
+    ):
         # 安全过滤：移除 shell 元字符，防止命令注入（subprocess 已使用 shell=False，
         # 此处为防御性过滤，避免下载器二次解释参数）
+        speed_limit = _as_int(speed_limit, 0, 0)
         arg_list = sanitize_arguments(args)
         # 安全：cookie 与自定义 header 也会进入 --header / -headers，
         # 必须和 arguments 一样过滤 CRLF，否则可注入额外 HTTP 头 (CWE-113)。
@@ -1385,8 +1546,10 @@ class DownloadHandler(BaseHTTPRequestHandler):
             if not proxy:
                 return []
             return [
-                "-e", f"http_proxy={proxy}",
-                "-e", f"https_proxy={proxy}",
+                "-e",
+                f"http_proxy={proxy}",
+                "-e",
+                f"https_proxy={proxy}",
                 "--proxy=on",
             ]
 
@@ -1468,8 +1631,16 @@ class DownloadHandler(BaseHTTPRequestHandler):
         # -c copy avoids re-encoding (fast + lossless). User args appended last
         # so they can override codec / format if desired.
         ffmpeg_cmd = [
-            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-            "-i", url, "-c", "copy", out_path,
+            "ffmpeg",
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-i",
+            url,
+            "-c",
+            "copy",
+            out_path,
         ]
         # Forward cookies / custom headers via -headers (applies to all input
         # requests ffmpeg makes, including segment fetches for HLS).
@@ -1498,12 +1669,16 @@ class DownloadHandler(BaseHTTPRequestHandler):
         #   --console-log-level=error  quieter output
         # Cookies / headers are forwarded via --header; proxy via --all-proxy.
         aria2_cmd = [
-            "aria2c", "-c",
-            "-x16", "-s16", "-k1M",
+            "aria2c",
+            "-c",
+            "-x16",
+            "-s16",
+            "-k1M",
             "--file-allocation=none",
             "--console-log-level=error",
             "--summary-interval=0",
-            "-d", download_dir,
+            "-d",
+            download_dir,
         ]
         if filename:
             aria2_cmd.extend(["-o", sanitize_filename(filename)])
@@ -1571,11 +1746,11 @@ class DownloadHandler(BaseHTTPRequestHandler):
         try:
             _validate_url_scheme(url)
 
-            req = urllib.request.Request(url, method="HEAD", headers=headers)
+            req = urllib.request.Request(url, method="HEAD", headers=headers)  # noqa: S310
             if cookies:
                 req.add_header("Cookie", cookies)
             opener = _get_urllib_opener(proxy)
-            resp = opener.open(req, timeout=10)  # noqa: S310
+            resp = opener.open(req, timeout=10)
             size_raw = resp.headers.get("Content-Length") or resp.headers.get("content-length") or ""
             try:
                 size = int(size_raw) if size_raw else 0
@@ -1611,23 +1786,32 @@ class DownloadHandler(BaseHTTPRequestHandler):
                 if fallback:
                     self._send_json(fallback)
                     return
-            self._send_json({
-                "status": "error",
-                "message": f"HTTP {e.code}: {e.reason}",
-                "url": url,
-            }, status=200)
+            self._send_json(
+                {
+                    "status": "error",
+                    "message": f"HTTP {e.code}: {e.reason}",
+                    "url": url,
+                },
+                status=200,
+            )
         except urllib.error.URLError as e:
-            self._send_json({
-                "status": "error",
-                "message": f"URL error: {e.reason}",
-                "url": url,
-            }, status=200)
+            self._send_json(
+                {
+                    "status": "error",
+                    "message": f"URL error: {e.reason}",
+                    "url": url,
+                },
+                status=200,
+            )
         except Exception:
-            self._send_json({
-                "status": "error",
-                "message": "URL check failed due to an internal error.",
-                "url": url,
-            }, status=200)
+            self._send_json(
+                {
+                    "status": "error",
+                    "message": "URL check failed due to an internal error.",
+                    "url": url,
+                },
+                status=200,
+            )
 
     def _check_via_get(self, url, headers, cookies, proxy):
         """Fallback when HEAD is rejected: issue a small ranged GET request."""
@@ -1636,11 +1820,11 @@ class DownloadHandler(BaseHTTPRequestHandler):
             get_headers["Range"] = "bytes=0-0"
             _validate_url_scheme(url)
 
-            req = urllib.request.Request(url, method="GET", headers=get_headers)
+            req = urllib.request.Request(url, method="GET", headers=get_headers)  # noqa: S310
             if cookies:
                 req.add_header("Cookie", cookies)
             opener = _get_urllib_opener(proxy)
-            resp = opener.open(req, timeout=10)  # noqa: S310
+            resp = opener.open(req, timeout=10)
             # Content-Range: bytes 0-0/12345 -> total = 12345
             cr = resp.headers.get("Content-Range") or resp.headers.get("content-range") or ""
             size = 0
@@ -1709,13 +1893,10 @@ class DownloadHandler(BaseHTTPRequestHandler):
         cfg = load_config()
         download_dir = cfg.get("download_dir") or os.path.join(os.path.expanduser("~"), "Downloads")
         url_rules = cfg.get("url_rules", [])
-        max_retries = cfg.get("max_retries", 3)
-        try:
-            client_concurrent = int(data.get("concurrent_limit", 0))
-        except (TypeError, ValueError):
-            client_concurrent = 0
-        concurrent_limit = client_concurrent or cfg.get("concurrent_limit", 5)
-        speed_limit = data.get("speed_limit", 0) or cfg.get("speed_limit", 0)
+        max_retries = min(_as_int(cfg.get("max_retries", 3), 3, 0), MAX_SUPPORTED_RETRIES)
+        client_concurrent = min(_as_int(data.get("concurrent_limit", 0), 0, 0), 100)
+        concurrent_limit = client_concurrent or _as_int(cfg.get("concurrent_limit", 5), 5, 1)
+        speed_limit = _as_int(data.get("speed_limit", 0), 0, 0) or _as_int(cfg.get("speed_limit", 0), 0, 0)
 
         if not proxy and cfg.get("proxy_url"):
             proxy = str(cfg.get("proxy_url") or "").strip()
@@ -1771,37 +1952,44 @@ class DownloadHandler(BaseHTTPRequestHandler):
                 _validate_url_scheme(url)
             except ValueError as e:
                 results.append({"url": url, "status": "error", "message": str(e)})
-                batch_entries.append({
-                    "timestamp": datetime.datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
-                    "url": url,
-                    "program": program,
-                    "filename": sanitize_filename(get_filename_from_url(url)) or "download",
-                    "status": "error",
-                    "message": str(e),
-                    "retries": 0,
-                    "source": source,
-                    "category": "",
-                })
+                batch_entries.append(
+                    {
+                        "timestamp": datetime.datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
+                        "url": url,
+                        "program": program,
+                        "filename": sanitize_filename(get_filename_from_url(url)) or "download",
+                        "status": "error",
+                        "message": str(e),
+                        "retries": 0,
+                        "source": source,
+                        "category": "",
+                    }
+                )
                 continue
 
-            # v1.9.1: 批量下载中增加并发限制检查
+            # 原子预留并发槽位，避免并发 batch 请求同时读到旧的活跃数
+            slot = _reserve_task_slot(concurrent_limit)
             active = self._count_active_downloads()
-            if active >= concurrent_limit:
-                results.append({
-                    "url": url,
-                    "status": "error",
-                    "message": f"Concurrent download limit reached ({active}/{concurrent_limit})",
-                })
-                batch_entries.append({
-                    "timestamp": datetime.datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
-                    "url": url,
-                    "program": program,
-                    "filename": sanitize_filename(get_filename_from_url(url)) or "download",
-                    "status": "error",
-                    "message": "Concurrent download limit reached",
-                    "source": source,
-                    "category": "",
-                })
+            if slot is None:
+                results.append(
+                    {
+                        "url": url,
+                        "status": "error",
+                        "message": f"Concurrent download limit reached ({active}/{concurrent_limit})",
+                    }
+                )
+                batch_entries.append(
+                    {
+                        "timestamp": datetime.datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
+                        "url": url,
+                        "program": program,
+                        "filename": sanitize_filename(get_filename_from_url(url)) or "download",
+                        "status": "error",
+                        "message": "Concurrent download limit reached",
+                        "source": source,
+                        "category": "",
+                    }
+                )
                 continue
 
             filename = sanitize_filename(get_filename_from_url(url)) or "download"
@@ -1826,9 +2014,17 @@ class DownloadHandler(BaseHTTPRequestHandler):
             result = None
             for attempt in range(max_retries + 1):
                 result = self._start_download(
-                    url, chosen, args, filename, effective_dir,
-                    speed_limit, cookies=cookies, headers=headers, proxy=proxy,
+                    url,
+                    chosen,
+                    args,
+                    filename,
+                    effective_dir,
+                    speed_limit,
+                    cookies=cookies,
+                    headers=headers,
+                    proxy=proxy,
                     source=source,
+                    reserved_task_id=slot,
                 )
                 if result.get("status") == "success":
                     self._register_download()
@@ -1838,39 +2034,51 @@ class DownloadHandler(BaseHTTPRequestHandler):
             status = result.get("status", "error")
             if status == "success":
                 success_count += 1
-            results.append({
-                "url": url,
-                "status": status,
-                "message": result.get("message", ""),
-                "program": chosen,
-                "filename": filename,
-                "task_id": result.get("task_id", ""),
-            })
-            batch_entries.append({
-                "timestamp": datetime.datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
-                "url": url,
-                "program": chosen,
-                "filename": filename,
-                "status": status,
-                "message": result.get("message", ""),
-                # 与单下载一致：attempt 即实际重试次数（成功时也记录）
-                "retries": attempt,
-                "source": source,
-                "category": category_subfolder,
-            })
+            results.append(
+                {
+                    "url": url,
+                    "status": status,
+                    "message": result.get("message", ""),
+                    "program": chosen,
+                    "filename": filename,
+                    "task_id": result.get("task_id", ""),
+                }
+            )
+            batch_entries.append(
+                {
+                    "timestamp": datetime.datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
+                    "url": url,
+                    "program": chosen,
+                    "filename": filename,
+                    "status": status,
+                    "message": result.get("message", ""),
+                    # 与单下载一致：attempt 即实际重试次数（成功时也记录）
+                    "retries": attempt,
+                    "source": source,
+                    "category": category_subfolder,
+                }
+            )
+            _release_task_slot(slot)
 
         # v1.9.1: 批量写入历史，避免每个 URL 都全量读写文件
+        history_saved = True
         if batch_entries:
-            append_history_batch(batch_entries)
+            history_saved = append_history_batch(batch_entries)
+            if not history_saved:
+                log_message("ERROR", "Batch result not persisted to history")
 
         log_message("INFO", f"Batch forward: {success_count}/{len(urls)} succeeded")
-        self._send_json({
-            "status": "ok",
-            "total": len(urls),
-            "success": success_count,
-            "failed": len(urls) - success_count,
-            "results": results,
-        })
+        self._send_json(
+            {
+                "status": "ok",
+                "total": len(urls),
+                "success": success_count,
+                "failed": len(urls) - success_count,
+                "results": results,
+                "history_saved": history_saved,
+            },
+            status=200 if history_saved else 500,
+        )
 
     def _handle_export(self):
         """Export history as JSON or CSV"""
@@ -1881,18 +2089,21 @@ class DownloadHandler(BaseHTTPRequestHandler):
         if fmt == "csv":
             import csv
             import io
+
             output = io.StringIO()
             writer = csv.writer(output)
             writer.writerow(["timestamp", "url", "filename", "program", "status", "message"])
             for item in history:
-                writer.writerow([
-                    item.get("timestamp", ""),
-                    item.get("url", ""),
-                    item.get("filename", ""),
-                    item.get("program", ""),
-                    item.get("status", ""),
-                    item.get("message", ""),
-                ])
+                writer.writerow(
+                    [
+                        item.get("timestamp", ""),
+                        item.get("url", ""),
+                        item.get("filename", ""),
+                        item.get("program", ""),
+                        item.get("status", ""),
+                        item.get("message", ""),
+                    ]
+                )
             content_type = "text/csv; charset=utf-8"
             body = output.getvalue().encode("utf-8")
             self.send_response(200)
@@ -1949,7 +2160,6 @@ class DownloadHandler(BaseHTTPRequestHandler):
     def log_message(self, format, *args):
         """Route server access log to our own log file instead of stderr"""
         # Keep quiet for common success cases; only log errors in other places
-        pass
 
 
 def run_server():

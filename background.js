@@ -19,6 +19,8 @@ let activeDownloads = 0;
 // server. When non-empty, all non-/ping requests carry an
 // `Authorization: Bearer <token>` header. Loaded from chrome.storage.local.
 let authToken = "";
+// 启动读取期间若 token 已被更新，旧快照不得回写覆盖新值
+let tokenDirty = false;
 
 // --- Notification preferences (loaded from storage) ---
 let notifyPrefs = {
@@ -46,13 +48,16 @@ async function loadNotifyPrefs() {
     // v1.9.0: Bearer token 改用 chrome.storage.session 存储（MV3），
     // 避免敏感令牌在浏览器关闭后仍持久化于 local 存储中
     const sessionData = await chrome.storage.session.get(["authToken"]);
+    if (tokenDirty) return; // onChanged / message 已应用更新的令牌
     if (typeof sessionData.authToken === "string") authToken = sessionData.authToken;
   } catch (e) {
     // 读取偏好失败时记录警告，避免静默吞错导致问题难以排查
     console.warn("loadNotifyPrefs 读取存储失败:", e);
   }
 }
-loadNotifyPrefs();
+// MV3 worker 可能被任意事件唤醒，storage 读取是异步的：
+// 未等它完成就发出的 fetchJSON 会缺 Bearer 头，被服务器 401 拒绝。
+const prefsReady = loadNotifyPrefs();
 
 // Listen for pref changes from popup
 chrome.storage.onChanged.addListener((changes, area) => {
@@ -71,6 +76,7 @@ chrome.storage.onChanged.addListener((changes, area) => {
   }
   // v1.9.0: Bearer token 改用 chrome.storage.session 存储，监听 session 区域变化
   if (area === "session" && changes.authToken) {
+    tokenDirty = true;
     authToken = changes.authToken.newValue || "";
   }
 });
@@ -162,6 +168,8 @@ async function getReferer(tabId) {
 }
 
 async function fetchJSON(url, options) {
+  // 等待令牌/偏好装载完成，避免 worker 唤醒竞态导致的未鉴权请求
+  await prefsReady;
   // v1.9.0: inject Bearer token into all requests when configured.
   // /ping is exempt on the server side, but sending the header there is
   // harmless and keeps the code path uniform.
@@ -488,6 +496,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   // v1.9.0: save the auth token to chrome.storage.local (synced to background
   // via the storage.onChanged listener above).
   if (msg && msg.type === "set-auth-token") {
+    tokenDirty = true;
     authToken = msg.token || "";
     // Bearer token 改用 chrome.storage.session 存储，避免敏感令牌持久化
     chrome.storage.session.set({ authToken: msg.token || "" });
