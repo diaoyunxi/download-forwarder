@@ -147,3 +147,82 @@ class ServerRegression(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ReviewFollowups(ServerRegression):
+    """AI 评审意见对应的回归覆盖。"""
+
+    def test_as_int_infinite_value_falls_back(self):
+        self.assertEqual(srv._as_int(float("inf"), 7, 1), 7)
+        self.assertEqual(srv._as_int(float("-inf"), 7, 1), 7)
+
+    def test_config_save_reports_failure(self):
+        import tempfile as tf
+        original = tf.mkstemp
+        def boom(*_args, **_kwargs):
+            raise OSError("disk full")
+        tf.mkstemp = boom
+        try:
+            self.assertFalse(srv.save_config({"program": "wget"}))
+            self.assertFalse(srv.append_history_batch([{"url": "https://example.com"}]))
+        finally:
+            tf.mkstemp = original
+
+    def test_config_update_returns_500_when_persist_fails(self):
+        import tempfile as tf
+        original = tf.mkstemp
+        def boom(*_args, **_kwargs):
+            raise OSError("disk full")
+        tf.mkstemp = boom
+        try:
+            status, _ = self.request("/config", token="secret", method="POST", body={"program": "curl"})
+            self.assertEqual(status, 500)
+        finally:
+            tf.mkstemp = original
+
+    def test_cross_origin_and_content_type_are_rejected(self):
+        payload = json.dumps({"url": "https://example.com/a.zip"}).encode()
+        r = urllib.request.Request(
+            f"http://127.0.0.1:{self.port}/download", data=payload, method="POST")
+        r.add_header("Origin", "https://evil.example")
+        r.add_header("Content-Type", "text/plain")
+        try:
+            with urllib.request.urlopen(r, timeout=5) as resp:
+                self.fail(f"应拒绝跨站请求: {resp.status}")
+        except urllib.error.HTTPError as e:
+            self.assertEqual(e.code, 403)
+
+        r2 = urllib.request.Request(
+            f"http://127.0.0.1:{self.port}/download", data=payload, method="POST")
+        r2.add_header("Origin", "chrome-extension://abcdefghijklmnop")
+        r2.add_header("Content-Type", "text/plain")
+        r2.add_header("Authorization", "Bearer secret")
+        try:
+            with urllib.request.urlopen(r2, timeout=5) as resp:
+                self.fail(f"应拒绝非 JSON Content-Type: {resp.status}")
+        except urllib.error.HTTPError as e:
+            self.assertEqual(e.code, 415)
+
+    def test_negative_concurrent_limit_does_not_reject_all(self):
+        from unittest import mock
+        srv._tasks.clear()
+        with mock.patch.object(srv.DownloadHandler, "_start_download",
+                               return_value={"status": "success", "task_id": "x"}):
+            status, body = self.request(
+                "/download", token="secret", method="POST",
+                body={"url": "https://example.com/a.zip", "concurrent_limit": -9},
+            )
+        self.assertNotEqual(status, 429, body)
+        srv._tasks.clear()
+
+    def test_reserve_task_slot_is_atomic(self):
+        srv._tasks.clear()
+        a = srv._reserve_task_slot(1)
+        self.assertIsNotNone(a)
+        self.assertIsNone(srv._reserve_task_slot(1))
+        srv._release_task_slot(a)
+        self.assertIsNotNone(srv._reserve_task_slot(1))
+        srv._tasks.clear()
+
+    def test_max_supported_retries_is_bounded(self):
+        self.assertLessEqual(srv.MAX_SUPPORTED_RETRIES, 5)

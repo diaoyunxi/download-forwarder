@@ -101,3 +101,35 @@ test("service worker 唤醒竞态：受保护端点的请求不会漏掉 Bearer 
       "storage.session 异步装载完成前不得发出未鉴权的受保护端点请求");
   }
 });
+
+test("启动读取不会覆盖更新的令牌", async () => {
+  const { listeners, requests } = boot({ sessionDelayMs: 40 });
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  // 读取 pending 期间由 session onChanged 应用新令牌
+  listeners.storageChanged(
+    { authToken: { newValue: "fresh", oldValue: "secret" } }, "session");
+  await sleep(60);
+  listeners.message({ type: "list-tasks" }, {}, () => {});
+  await sleep(20);
+  const taskReqs = requests.filter((r) => r.url.endsWith("/tasks"));
+  assert.ok(taskReqs.length > 0, "建立连接后应能发出 /tasks 请求");
+  for (const r of taskReqs) {
+    assert.equal(r.opts.headers.Authorization, "Bearer fresh",
+      "启动读取的旧快照不能覆盖新令牌");
+  }
+});
+
+test("服务器未连接时 list-tasks 不产生请求", async () => {
+  const { listeners, requests } = boot({ sessionDelayMs: 0 });
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  await sleep(30);
+  const before = requests.filter((r) => r.url.endsWith("/tasks")).length;
+  assert.equal(before, 0);
+  // 明确触发一次状态确认，避免依赖 serverConnected 的隐式初值
+  listeners.alarm({ name: "df-ping" });
+  await sleep(30);
+  listeners.message({ type: "list-tasks" }, {}, () => {});
+  await sleep(20);
+  assert.ok(requests.some((r) => r.url.endsWith("/tasks")),
+    "已连接服务器后应记录 /tasks 请求");
+});
