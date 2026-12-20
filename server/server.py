@@ -1252,7 +1252,10 @@ class DownloadHandler(BaseHTTPRequestHandler):
         self.wfile.write(json.dumps(result, ensure_ascii=False).encode("utf-8"))
 
     def _handle_config_update(self, data):
-        cfg = load_config()
+        # load_config() 返回的是内存缓存对象的引用。就地修改会让「保存失败」
+        # 也把变更写进缓存（例如 auth_token 被清空后 _check_auth 直接放行），
+        # 与磁盘状态不一致；先复制一份，只有 save_config 成功才更新缓存。
+        cfg = dict(load_config())
         if "download_dir" in data and data["download_dir"]:
             proposed = os.path.abspath(str(data["download_dir"]))
             # 安全校验：拒绝写入系统敏感目录（CWE-73: External Control of File Name or Path）

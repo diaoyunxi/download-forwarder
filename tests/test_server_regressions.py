@@ -65,6 +65,21 @@ class ServerRegression(unittest.TestCase):
         except urllib.error.HTTPError as e:
             return e.code, json.loads(e.read().decode())
 
+    def test_failed_config_save_does_not_disable_auth(self):
+        """POST /config 保存失败时，不能因就地修改缓存 dict 而清空 auth_token。"""
+        from unittest import mock
+
+        self.assertEqual(self.request("/history")[0], 401)
+        with mock.patch.object(srv, "save_config", return_value=False):
+            status, _body = self.request(
+                "/config", token="secret", method="POST", body={"auth_token": ""}
+            )
+            self.assertEqual(status, 500)
+        # 磁盘与缓存都必须仍是原令牌；否则一次失败的配置更新就绕过全部鉴权
+        self.assertEqual(srv.load_config()["auth_token"], "secret")
+        self.assertEqual(self.request("/history")[0], 401)
+        self.assertEqual(self.request("/ping")[1]["auth_required"], True)
+
     def test_config_get_does_not_mutate_cached_config(self):
         """GET /config 曾把缓存 dict 里的 auth_token pop 掉，导致鉴权整体失效。"""
         self.assertEqual(self.request("/ping")[1]["auth_required"], True)
